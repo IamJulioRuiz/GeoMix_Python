@@ -1,0 +1,517 @@
+import sys
+import signal
+import psycopg2
+import requests
+from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QGridLayout, 
+                             QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame, 
+                             QDialog, QPushButton, QGraphicsDropShadowEffect)
+from PyQt6.QtGui import QPixmap, QFont, QColor, QGuiApplication
+from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal
+
+# ==========================================
+# 1. CONFIGURACIÓN
+# ==========================================
+print("--- INICIANDO CONFIGURACIÓN ---")
+DB_CONFIG = {
+#    "dbname":
+#    "user": 
+#    "password":  
+#    "host": 
+#    "port": 
+}
+
+URL_BASE_IMAGENES = "http://127.0.0.1:5000/static/imagenes/"
+
+ID_USUARIO_DEFAULT = 1
+ESTADO_LISTO = 0
+ESTADO_ERROR = 1
+ESTADO_PREPARANDO = 2
+
+ESTILO_GLOBAL = """
+    QMainWindow { background-color: #f8fafc; }
+    QScrollArea { background-color: #f8fafc; border: none; }
+    QWidget { font-family: 'Segoe UI', 'Roboto', sans-serif; }
+    QDialog { background-color: transparent; }
+"""
+
+# ==========================================
+# 2. CLASES AUXILIARES
+# ==========================================
+class DescargadorImagen(QThread):
+    imagen_lista = pyqtSignal(QPixmap)
+    error = pyqtSignal()
+    def __init__(self, url):
+        super().__init__()
+        self.url = url
+    def run(self):
+        try:
+            response = requests.get(self.url, timeout=3)
+            if response.status_code == 200:
+                pixmap = QPixmap()
+                pixmap.loadFromData(response.content)
+                self.imagen_lista.emit(pixmap)
+            else:
+                self.error.emit()
+        except:
+            self.error.emit()
+
+class Database:
+    @staticmethod
+    def connect():
+        try:
+            return psycopg2.connect(**DB_CONFIG)
+        except Exception as e:
+            print(f"❌ ERROR CRÍTICO DB: {e}")
+            return None
+
+    @staticmethod
+    def limpiar_zombies():
+        conn = Database.connect()
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE pedidos SET estado = %s WHERE estado = %s", (ESTADO_ERROR, ESTADO_PREPARANDO))
+                    conn.commit()
+            except Exception as e:
+                print(f"⚠️ Error limpiando zombies: {e}")
+            finally:
+                conn.close()
+
+    @staticmethod
+    def obtener_bebidas():
+        conn = Database.connect()
+        data = []
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id, nombre, precio, image_url FROM bebidas ORDER BY nombre")
+                    data = cur.fetchall()
+            finally:
+                conn.close()
+        return data
+
+    @staticmethod
+    def obtener_estado_pedido(id_pedido):
+        conn = Database.connect()
+        estado = None
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT estado FROM pedidos WHERE id_pedido = %s", (id_pedido,))
+                    res = cur.fetchone()
+                    if res: estado = res[0]
+            finally:
+                conn.close()
+        return estado
+
+    @staticmethod
+    def obtener_pedido_activo():
+        conn = Database.connect()
+        id_p = None
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id_pedido FROM pedidos WHERE estado = %s LIMIT 1", (ESTADO_PREPARANDO,))
+                    res = cur.fetchone()
+                    if res: id_p = res[0]
+            finally:
+                conn.close()
+        return id_p
+    @staticmethod
+    def obtener_estado_maquina():
+        """Devuelve un diccionario con el estado físico de la máquina"""
+        conn = Database.connect()
+        # Valores por defecto (Asumimos todo bien si falla la DB)
+        # alerta_vaso = False (No hay alerta, todo bien)
+        # limpiando = False (No está limpiando)
+        estado = {"alerta_vaso": False, "limpiando": False} 
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    # Consulta a tu tabla real
+                    cur.execute("SELECT alerta_vaso, limpiando FROM public.sistema_estado WHERE id = 1")
+                    res = cur.fetchone()
+                    if res:
+                        estado["alerta_vaso"] = res[0] # Boolean
+                        estado["limpiando"] = res[1]   # Boolean
+            except Exception as e:
+                print(f"Error leyendo sistema_estado: {e}")
+            finally:
+                conn.close()
+        return estado
+
+    @staticmethod
+    def crear_pedido(bebida_id, precio_total):
+        conn = Database.connect()
+        if not conn: return None
+        id_pedido = None
+        try:
+            cur = conn.cursor()
+            sql = "INSERT INTO pedidos (usuario_id, total, estado, fecha) VALUES (%s, %s, %s, NOW()) RETURNING id_pedido;"
+            cur.execute(sql, (ID_USUARIO_DEFAULT, precio_total, ESTADO_PREPARANDO))
+            id_pedido = cur.fetchone()[0]
+            cur.execute("INSERT INTO pedidos_bebidas (id_pedido, bebida_id, cantidad) VALUES (%s, %s, 1)", (id_pedido, bebida_id))
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            print(f"Error creando pedido: {e}")
+        finally:
+            conn.close()
+        return id_pedido
+
+# ==========================================
+# 3. PANTALLAS Y DIÁLOGOS
+# ==========================================
+class DialogoAndroid(QDialog):
+    def __init__(self, titulo, mensaje, parent=None):
+        super().__init__(parent)
+        self.setModal(True)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedSize(500, 320)
+        self.resultado = False
+
+        layout = QVBoxLayout()
+        self.setLayout(layout)
+        container = QFrame()
+        container.setStyleSheet("background-color: white; border-radius: 25px;")
+        shadow = QGraphicsDropShadowEffect()
+        shadow.setBlurRadius(25); shadow.setColor(QColor(0,0,0,60)); shadow.setOffset(0,5)
+        container.setGraphicsEffect(shadow)
+        
+        l_cont = QVBoxLayout(container); l_cont.setContentsMargins(30,30,30,30)
+        
+        lbl_t = QLabel(titulo)
+        lbl_t.setStyleSheet("font-size: 26px; font-weight: bold; color: #f97316;")
+        lbl_t.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        lbl_m = QLabel(mensaje)
+        lbl_m.setWordWrap(True)
+        lbl_m.setStyleSheet("font-size: 18px; color: #334155; margin-top: 10px;")
+        lbl_m.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        l_btn = QHBoxLayout()
+        btn_no = QPushButton("CANCELAR")
+        btn_no.setStyleSheet("background-color: #cbd5e1; color: #334155; border-radius: 12px; padding: 15px; font-weight: bold; border: none;")
+        btn_no.clicked.connect(self.cancelar)
+        
+        btn_si = QPushButton("SÍ, PEDIR")
+        btn_si.setStyleSheet("background-color: #f97316; color: white; border-radius: 12px; padding: 15px; font-weight: bold; border: none;")
+        btn_si.clicked.connect(self.aceptar)
+        
+        l_btn.addWidget(btn_no); l_btn.addWidget(btn_si)
+        l_cont.addWidget(lbl_t); l_cont.addWidget(lbl_m); l_cont.addStretch(); l_cont.addLayout(l_btn)
+        layout.addWidget(container)
+
+    def aceptar(self): self.resultado = True; self.close()
+    def cancelar(self): self.resultado = False; self.close()
+
+class DialogoPreparando(QDialog):
+    def __init__(self, id_pedido, parent=None):
+        super().__init__(parent)
+        self.id_pedido = id_pedido
+        self.setModal(True)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedSize(600, 450)
+        
+        layout = QVBoxLayout()
+        self.setLayout(layout)
+        tarjeta = QFrame()
+        tarjeta.setStyleSheet("background-color: white; border-radius: 30px; border: 2px solid #f97316;")
+        shadow = QGraphicsDropShadowEffect()
+        shadow.setBlurRadius(40); shadow.setColor(QColor(0,0,0,80)); shadow.setOffset(0,10)
+        tarjeta.setGraphicsEffect(shadow)
+        
+        l_t = QVBoxLayout(tarjeta)
+        l_t.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        self.lbl_ico = QLabel("⚙️")
+        self.lbl_ico.setFont(QFont("Sans Serif", 80))
+        self.lbl_ico.setStyleSheet("color: #334155; border: none;")
+        self.lbl_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        self.lbl_tit = QLabel("PREPARANDO")
+        self.lbl_tit.setFont(QFont("Arial", 32, QFont.Weight.Bold))
+        self.lbl_tit.setStyleSheet("color: #f97316; border: none; margin-top: 10px;")
+        
+        self.lbl_sub = QLabel(f"Tu Pedido #{id_pedido}\nPor favor espera...")
+        self.lbl_sub.setFont(QFont("Arial", 18))
+        self.lbl_sub.setStyleSheet("color: #64748b; border: none;")
+        self.lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        l_t.addWidget(self.lbl_ico); l_t.addWidget(self.lbl_tit); l_t.addWidget(self.lbl_sub)
+        layout.addWidget(tarjeta)
+        
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.verificar)
+        self.timer.start(500)
+
+    def verificar(self):
+        estado = Database.obtener_estado_pedido(self.id_pedido)
+        if estado == ESTADO_LISTO:
+            self.timer.stop()
+            self.lbl_ico.setText("✅")
+            self.lbl_tit.setText("¡LISTO!")
+            self.lbl_tit.setStyleSheet("color: #22c55e; border: none;")
+            self.lbl_sub.setText("Retira tu bebida")
+            QTimer.singleShot(3000, self.close)
+        elif estado == ESTADO_ERROR:
+            self.timer.stop()
+            self.lbl_ico.setText("❌"); self.lbl_tit.setText("ERROR")
+            self.lbl_tit.setStyleSheet("color: #ef4444; border: none;")
+            QTimer.singleShot(4000, self.close)
+
+# ==========================================
+# 4. PANTALLA DE BLOQUEO (LIMPIEZA / VASOS / OCUPADO)
+# ==========================================
+class PantallaBloqueo(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setModal(True)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        
+        if parent: self.setGeometry(parent.geometry())
+        else: self.showFullScreen()
+
+        layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0)
+        
+        # Fondo oscuro
+        self.fondo = QFrame()
+        self.fondo.setStyleSheet("background-color: rgba(0, 0, 0, 190);")
+        l_fondo = QVBoxLayout(self.fondo); l_fondo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        # Tarjeta
+        self.tarjeta = QFrame(); self.tarjeta.setFixedSize(600, 400)
+        
+        shadow = QGraphicsDropShadowEffect()
+        shadow.setBlurRadius(50); shadow.setColor(QColor(0,0,0,150)); shadow.setOffset(0,15)
+        self.tarjeta.setGraphicsEffect(shadow)
+        
+        l_t = QVBoxLayout(self.tarjeta); l_t.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        self.lbl_ico = QLabel("")
+        self.lbl_ico.setFont(QFont("Segoe UI Emoji", 80))
+        self.lbl_ico.setStyleSheet("border: none; background: transparent;")
+        self.lbl_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        self.lbl_tit = QLabel("")
+        self.lbl_tit.setFont(QFont("Arial", 36, QFont.Weight.Bold))
+        self.lbl_tit.setStyleSheet("color: white; margin-top: 10px; border: none; background: transparent;")
+        self.lbl_tit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        self.lbl_sub = QLabel("")
+        self.lbl_sub.setFont(QFont("Arial", 18))
+        self.lbl_sub.setStyleSheet("color: #f1f5f9; border: none; background: transparent;")
+        self.lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        l_t.addWidget(self.lbl_ico); l_t.addWidget(self.lbl_tit); l_t.addWidget(self.lbl_sub)
+        l_fondo.addWidget(self.tarjeta)
+        layout.addWidget(self.fondo)
+
+    def actualizar_datos(self, tipo, extra_info=""):
+        """
+        tipo: 'limpieza', 'sin_vasos', 'ocupado'
+        """
+        if tipo == 'limpieza':
+            color = "#0ea5e9" # Azul Cyan
+            borde = "#bae6fd"
+            ico = "🧹"
+            tit = "EN LIMPIEZA"
+            sub = "Estamos poniendo guapa la máquina.\nVuelve en unos minutos."
+        elif tipo == 'sin_vasos':
+            color = "#f59e0b" # Ambar/Naranja
+            borde = "#fcd34d"
+            ico = "🥤"
+            tit = "ALERTA VASOS"
+            sub = "Faltan vasos en la máquina.\nAvise al personal por favor."
+        else: # Ocupado
+            color = "#ef4444" # Rojo
+            borde = "#fee2e2"
+            ico = "✋"
+            tit = "MÁQUINA EN USO"
+            sub = f"Preparando pedido externo #{extra_info}...\nPor favor espere."
+
+        self.tarjeta.setStyleSheet(f"""
+            background-color: {color}; 
+            border-radius: 30px; 
+            border: 4px solid {borde};
+        """)
+        self.lbl_ico.setText(ico)
+        self.lbl_tit.setText(tit)
+        self.lbl_sub.setText(sub)
+
+    def showEvent(self, event):
+        if self.parent(): self.setGeometry(self.parent().geometry())
+        super().showEvent(event)
+
+# ==========================================
+# 5. TARJETA DE BEBIDA
+# ==========================================
+class TarjetaBebida(QFrame):
+    def __init__(self, id_bebida, nombre, precio, url_imagen_bd, parent=None):
+        super().__init__(parent)
+        self.id_bebida = id_bebida; self.nombre = nombre; self.precio = float(precio)
+        self.setFixedSize(380, 480)
+        self.setStyleSheet("""
+            QFrame#Card { background-color: white; border-radius: 20px; border: 1px solid #e2e8f0; }
+            QFrame#Card:hover { border: 3px solid #f97316; background-color: #fff7ed; }
+        """)
+        self.setObjectName("Card")
+        shadow = QGraphicsDropShadowEffect()
+        shadow.setBlurRadius(15); shadow.setColor(QColor(0,0,0,20)); shadow.setOffset(0,4)
+        self.setGraphicsEffect(shadow)
+
+        layout = QVBoxLayout(); layout.setContentsMargins(15,15,15,15)
+        
+        self.lbl_img = QLabel("☁️")
+        self.lbl_img.setAlignment(Qt.AlignmentFlag.AlignCenter); self.lbl_img.setFixedHeight(220)
+        self.lbl_img.setStyleSheet("border: none; background: transparent; color: #94a3b8; font-size: 30px;")
+        
+        nombre_archivo = url_imagen_bd.split('/')[-1]
+        url_final = f"{URL_BASE_IMAGENES}{nombre_archivo}"
+        self.hilo = DescargadorImagen(url_final)
+        self.hilo.imagen_lista.connect(self.mostrar_imagen)
+        self.hilo.error.connect(lambda: self.lbl_img.setText("📷"))
+        self.hilo.start()
+
+        lbl_n = QLabel(nombre)
+        lbl_n.setFont(QFont("Arial", 20, QFont.Weight.Bold)); lbl_n.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_n.setWordWrap(True); lbl_n.setStyleSheet("color: #334155; border: none;")
+        
+        lbl_p = QLabel(f"${self.precio:.2f}")
+        lbl_p.setFont(QFont("Arial", 28, QFont.Weight.Bold)); lbl_p.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_p.setStyleSheet("color: #f97316; border: none;")
+
+        layout.addWidget(self.lbl_img); layout.addWidget(lbl_n); layout.addWidget(lbl_p)
+        self.setLayout(layout)
+
+    def mostrar_imagen(self, pixmap):
+        if not pixmap.isNull():
+            scaled = pixmap.scaled(350, 220, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            self.lbl_img.setPixmap(scaled); self.lbl_img.setText("")
+
+    def mousePressEvent(self, event):
+        ventana = self.window()
+        if ventana.bloqueo_activo: return
+        d = DialogoAndroid("Confirmar Pedido", f"¿Deseas pedir {self.nombre} por ${self.precio:.2f}?", parent=ventana)
+        d.exec()
+        if d.resultado:
+            ventana.haciendo_pedido_local = True 
+            id_n = Database.crear_pedido(self.id_bebida, self.precio)
+            if id_n:
+                prep = DialogoPreparando(id_n, ventana)
+                prep.exec()
+            ventana.haciendo_pedido_local = False
+
+# ==========================================
+# 6. APP PRINCIPAL
+# ==========================================
+class GeoMixApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("GeoMix Kiosk")
+        print("--> Inicializando Ventana Principal...")
+        
+        # Flags
+        self.bloqueo_activo = False       
+        self.haciendo_pedido_local = False 
+        self.dialogo_ocupado = None       
+
+        screen_geo = QGuiApplication.primaryScreen().availableGeometry()
+        self.setGeometry(screen_geo)
+        QApplication.instance().setStyleSheet(ESTILO_GLOBAL)
+        
+        Database.limpiar_zombies()
+        
+        central = QWidget(); self.setCentralWidget(central)
+        layout = QVBoxLayout(central); layout.setContentsMargins(0,0,0,0)
+        
+        h_f = QFrame(); h_f.setStyleSheet("background-color: white; border-bottom: 1px solid #e2e8f0;")
+        h_l = QHBoxLayout(h_f); h_l.setContentsMargins(30,20,30,20)
+        lbl = QLabel("MENÚ GEOMIX"); lbl.setStyleSheet("color: #f97316; font-size: 34px; font-weight: 900; border: none;")
+        h_l.addWidget(lbl); h_l.addStretch()
+        layout.addWidget(h_f)
+
+        scroll = QScrollArea(); scroll.setWidgetResizable(True)
+        grid_c = QWidget()
+        self.grid = QGridLayout(grid_c); self.grid.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.grid.setSpacing(40); self.grid.setContentsMargins(40,40,40,40)
+        
+        print("--> Cargando Bebidas desde DB...")
+        self.cargar_bebidas()
+        
+        scroll.setWidget(grid_c)
+        layout.addWidget(scroll)
+        
+        print("--> Programando inicio de GUI...")
+        QTimer.singleShot(1000, self.arrancar_interfaz)
+
+    def arrancar_interfaz(self):
+        print("--> ¡MOSTRANDO INTERFAZ AHORA!")
+        self.show()
+        self.showFullScreen()
+        self.timer_monitor = QTimer()
+        self.timer_monitor.timeout.connect(self.verificar_ocupacion)
+        self.timer_monitor.start(2000)
+
+    def cargar_bebidas(self):
+        datos = Database.obtener_bebidas()
+        cols = max(1, self.width() // 420)
+        r, c = 0, 0
+        for b in datos:
+            t = TarjetaBebida(b[0], b[1], b[2], b[3])
+            self.grid.addWidget(t, r, c)
+            c += 1; 
+            if c >= cols: c=0; r+=1
+
+    # --- [ACTUALIZADO] LÓGICA DE BLOQUEO DE PANTALLA ---
+    def verificar_ocupacion(self):
+        # 1. Leemos el estado de la tabla sistema_estado
+        estado_maq = Database.obtener_estado_maquina() # {alerta_vaso: bool, limpiando: bool}
+        id_pedido_activo = Database.obtener_pedido_activo()
+        
+        tipo_bloqueo = None
+        info_extra = ""
+
+        # PRIORIDADES DE BLOQUEO:
+        
+        # 1. LIMPIEZA
+        if estado_maq["limpiando"]:
+            tipo_bloqueo = "limpieza"
+        
+        # 2. ALERTA DE VASOS
+        # Asumimos que alerta_vaso = TRUE significa "Alerta Activa" (Faltan vasos)
+        elif estado_maq["alerta_vaso"]:
+            tipo_bloqueo = "sin_vasos"
+            
+        # 3. PEDIDO AJENO EN PROCESO
+        elif id_pedido_activo and not self.haciendo_pedido_local:
+            tipo_bloqueo = "ocupado"
+            info_extra = id_pedido_activo
+
+        # APLICAR O QUITAR BLOQUEO EN LA GUI
+        if tipo_bloqueo:
+            if self.bloqueo_activo and self.dialogo_ocupado:
+                self.dialogo_ocupado.actualizar_datos(tipo_bloqueo, info_extra)
+            else:
+                print(f"🔒 BLOQUEANDO SISTEMA: {tipo_bloqueo}")
+                self.bloqueo_activo = True
+                self.dialogo_ocupado = PantallaBloqueo(parent=self)
+                self.dialogo_ocupado.actualizar_datos(tipo_bloqueo, info_extra)
+                self.dialogo_ocupado.show()
+        else:
+            if self.bloqueo_activo:
+                print("🔓 DESBLOQUEANDO SISTEMA")
+                self.bloqueo_activo = False
+                if self.dialogo_ocupado:
+                    self.dialogo_ocupado.close()
+                    self.dialogo_ocupado = None
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    print("--- INICIANDO APLICACIÓN ---")
+    app = QApplication(sys.argv)
+    ventana = GeoMixApp()
+    sys.exit(app.exec())
